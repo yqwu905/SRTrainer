@@ -8,13 +8,17 @@ import logging
 import math
 import numbers
 import random
+import struct
+import zlib
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
 from omegaconf import OmegaConf
 from omegaconf.errors import OmegaConfBaseException
+from PIL import Image
 from torch.utils.data import Dataset, default_collate
 
 from config.schema import AugmentConfig, DataSourceConfig, KernelConfig
@@ -33,6 +37,17 @@ from utils.text_geometry import canonical_quad
 
 __all__ = ["MixedSRDataset", "train_collate_fn"]
 
+_DEFAULT_MAX_LOAD_RETRIES: int = 100
+_IMAGE_LOAD_ERRORS: tuple[type[BaseException], ...] = (
+    OSError,
+    Image.DecompressionBombError,
+    EOFError,
+    SyntaxError,
+    ValueError,
+    struct.error,
+    zlib.error,
+)
+
 
 def _normalize_omegaconf(obj: Any, context: str) -> Any:
     if OmegaConf.is_config(obj):
@@ -46,6 +61,12 @@ def _normalize_omegaconf(obj: Any, context: str) -> Any:
 def _validate_positive_int(value: Any, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or int(value) < 1:
         raise ValueError(f"{name} must be a positive integer, got {value!r}.")
+    return int(value)
+
+
+def _validate_non_negative_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or int(value) < 0:
+        raise ValueError(f"{name} must be a non-negative integer, got {value!r}.")
     return int(value)
 
 
@@ -221,6 +242,11 @@ class MixedSRDataset(Dataset[dict[str, Any]]):
     into a single batch for GPU masked degradation. When any source carries glyph annotations
     (inline ``text_lines``/``glyphs`` or external ``glyphs_json``), emits crop-relative
     ``text_lines`` per sample for ``GlyphLoss``.
+
+    When loading a sample image fails (e.g., truncated, corrupted, or missing image file),
+    ``__getitem__`` logs a warning and sequentially tries subsequent samples within the same
+    source (wrapping around, up to ``max_load_retries`` fallback attempts) instead of aborting
+    training.
     """
 
     def __init__(
@@ -234,6 +260,7 @@ class MixedSRDataset(Dataset[dict[str, Any]]):
         is_main_process: bool = True,
         logger: Any = None,
         text_crop_prob: float = 0.0,
+        max_load_retries: int = _DEFAULT_MAX_LOAD_RETRIES,
     ) -> None:
         self.scale: int = _validate_positive_int(scale, "scale")
         self.gt_size: tuple[int, int] = resolve_gt_size(gt_size, self.scale)
@@ -242,6 +269,10 @@ class MixedSRDataset(Dataset[dict[str, Any]]):
             self.gt_size[1] // self.scale,
         )
         self.text_crop_prob: float = _validate_prob(text_crop_prob, "text_crop_prob")
+        self.max_load_retries: int = _validate_non_negative_int(
+            max_load_retries, "max_load_retries"
+        )
+        self._warned_failed_samples: set[tuple[int, int]] = set()
 
         if not isinstance(has_degradation, bool):
             raise TypeError(
@@ -409,9 +440,63 @@ class MixedSRDataset(Dataset[dict[str, Any]]):
             f"Index must be an int or a (source_id, sample_idx) tuple, got {type(index).__name__}."
         )
 
+    def _load_sample_with_fallback(
+        self,
+        source_id: int,
+        sample_idx: int,
+    ) -> tuple[TrainSample, torch.Tensor, torch.Tensor | None]:
+        """Load GT (and paired LQ) for ``(source_id, sample_idx)``, falling back sequentially on load errors."""
+        source_samples = self._samples_per_source[source_id]
+        source_size = self._source_sizes[source_id]
+        max_attempts = min(source_size, self.max_load_retries + 1)
+        last_exc: BaseException | None = None
+        last_path: Path | None = None
+
+        for offset in range(max_attempts):
+            cur_idx = (sample_idx + offset) % source_size
+            sample = source_samples[cur_idx]
+            failed_path = sample.gt_path
+            try:
+                gt = load_image(sample.gt_path)
+                if sample.need_degradation:
+                    lq_img: torch.Tensor | None = None
+                else:
+                    assert sample.lq_path is not None
+                    failed_path = sample.lq_path
+                    lq_img = load_image(sample.lq_path)
+                return sample, gt, lq_img
+            except _IMAGE_LOAD_ERRORS as exc:
+                last_exc = exc
+                last_path = failed_path
+                if offset + 1 < max_attempts:
+                    next_idx = (sample_idx + offset + 1) % source_size
+                    warn_key = (source_id, cur_idx)
+                    if warn_key not in self._warned_failed_samples:
+                        self._warned_failed_samples.add(warn_key)
+                        logging.getLogger("srtrainer").warning(
+                            "[Data] Failed to load image %s (source=%r, sample_idx=%d): %s: %s. "
+                            "Trying next sample (sample_idx=%d).",
+                            failed_path,
+                            sample.source_name,
+                            cur_idx,
+                            type(exc).__name__,
+                            exc,
+                            next_idx,
+                        )
+
+        assert last_exc is not None
+        if max_attempts == 1:
+            raise last_exc
+        source_name = self._source_stats[source_id].name
+        raise OSError(
+            f"Failed to load any valid image from source {source_name!r} after {max_attempts} "
+            f"attempt(s) starting at sample_idx={sample_idx} "
+            f"(last failed path: {last_path}): {type(last_exc).__name__}: {last_exc}"
+        ) from last_exc
+
     def __getitem__(self, index: tuple[int, int] | int) -> dict[str, Any]:
         source_id, sample_idx = self._resolve_index(index)
-        sample = self._samples_per_source[source_id][sample_idx]
+        sample, gt, lq_img = self._load_sample_with_fallback(source_id, sample_idx)
         do_aug = self._hflip or self._vflip or self._rot90
 
         focus_center: tuple[float, float] | None = None
@@ -424,12 +509,10 @@ class MixedSRDataset(Dataset[dict[str, Any]]):
             focus_center = _pick_text_focus_center(sample.text_lines)
 
         if not sample.need_degradation:
-            assert sample.lq_path is not None
-            gt = load_image(sample.gt_path)
-            lq = load_image(sample.lq_path)
+            assert lq_img is not None
             gt, lq, gt_top, gt_left, orig_h, orig_w = paired_random_crop_with_coords(
                 gt,
-                lq,
+                lq_img,
                 gt_size=self.gt_size,
                 scale=self.scale,
                 focus_center=focus_center,
@@ -457,7 +540,6 @@ class MixedSRDataset(Dataset[dict[str, Any]]):
                 item["sinc_kernel"] = torch.zeros((k, k), dtype=torch.float32)
         else:
             assert self.kernel_generator is not None
-            gt = load_image(sample.gt_path)
             gt, gt_top, gt_left, orig_h, orig_w = random_crop_with_coords(
                 gt,
                 gt_size=self.gt_size,
