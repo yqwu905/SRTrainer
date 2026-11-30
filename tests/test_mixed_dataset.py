@@ -1024,3 +1024,365 @@ def test_mixed_dataset_rectangular_gt_size_and_rot90_guard(tmp_path: Path) -> No
         is_main_process=False,
     )
     assert ds_square.gt_size == (32, 32)
+
+
+# ---------------------------------------------------------------------------
+# Corrupted / truncated / missing image fallback in MixedSRDataset
+# ---------------------------------------------------------------------------
+
+
+def _write_solid_image(path: Path, height: int, width: int, rgb: tuple[int, int, int]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    arr = np.full((height, width, 3), rgb, dtype=np.uint8)
+    Image.fromarray(arr, mode="RGB").save(path)
+
+
+def _write_truncated_image(path: Path, height: int, width: int, seed: int = 0) -> None:
+    _write_rgb_image(path, height, width, seed=seed)
+    raw = path.read_bytes()
+    path.write_bytes(raw[: len(raw) // 2])
+
+
+def test_mixed_dataset_skips_corrupted_and_wraps_within_source(tmp_path: Path) -> None:
+    root = tmp_path / "fallback_gt"
+    red = (220, 20, 20)
+    green = (20, 220, 20)
+    blue = (20, 20, 220)
+
+    _write_solid_image(root / "hr/0_red.png", 32, 32, red)
+    _write_truncated_image(root / "hr/1_trunc.png", 64, 64, seed=1)
+    (root / "hr/2_corrupt.png").write_bytes(b"not-a-valid-image")
+    # 3_missing.png intentionally not created
+    _write_solid_image(root / "hr/4_green.png", 32, 32, green)
+    _write_truncated_image(root / "hr/5_trunc.jpg", 64, 64, seed=2)
+
+    src0_json = _write_json(
+        tmp_path / "src0.json",
+        [
+            {"gt": "hr/0_red.png"},
+            {"gt": "hr/1_trunc.png"},
+            {"gt": "hr/2_corrupt.png"},
+            {"gt": "hr/3_missing.png"},
+            {"gt": "hr/4_green.png"},
+            {"gt": "hr/5_trunc.jpg"},
+        ],
+    )
+
+    root1 = tmp_path / "other_src"
+    _write_solid_image(root1 / "hr/0_blue.png", 32, 32, blue)
+    src1_json = _write_json(tmp_path / "src1.json", [{"gt": "hr/0_blue.png"}])
+
+    ds = MixedSRDataset(
+        sources=[
+            {"name": "src0", "root_dir": str(root), "json_path": str(src0_json), "ratio": 0.5},
+            {"name": "src1", "root_dir": str(root1), "json_path": str(src1_json), "ratio": 0.5},
+        ],
+        gt_size=32,
+        scale=4,
+        augment={"hflip": False, "vflip": False, "rot90": False},
+        has_degradation=True,
+        kernel_cfg={"kernel_size": 7, "kernel_range": [7]},
+        is_main_process=False,
+    )
+
+    sr_logger = logging.getLogger("srtrainer")
+    warnings_seen: list[str] = []
+
+    class _WarnHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            if record.levelno >= logging.WARNING:
+                warnings_seen.append(record.getMessage())
+
+    handler = _WarnHandler()
+    prev_level = sr_logger.level
+    sr_logger.setLevel(logging.WARNING)
+    sr_logger.addHandler(handler)
+    try:
+        # Skips consecutive truncated PNG, corrupt bytes, and missing file -> lands on 4_green.png
+        item_from_trunc = ds[(0, 1)]
+        assert int(item_from_trunc["source_id"].item()) == 0
+        expected_green = torch.tensor(green, dtype=torch.float32).view(3, 1, 1) / 255.0
+        assert torch.allclose(item_from_trunc["gt"], expected_green.expand(3, 32, 32))
+        assert len(warnings_seen) == 3
+        assert "1_trunc.png" in warnings_seen[0]
+        assert "2_corrupt.png" in warnings_seen[1]
+        assert "3_missing.png" in warnings_seen[2]
+
+        # Re-visiting the same broken index still falls back cleanly without repeating warnings
+        item_again = ds[(0, 1)]
+        assert torch.allclose(item_again["gt"], expected_green.expand(3, 32, 32))
+        assert len(warnings_seen) == 3
+
+        # Last sample in src0 is truncated -> wraps to src0[0] (red), never crosses into src1 (blue)
+        item_wrap = ds[(0, 5)]
+        assert int(item_wrap["source_id"].item()) == 0
+        expected_red = torch.tensor(red, dtype=torch.float32).view(3, 1, 1) / 255.0
+        assert torch.allclose(item_wrap["gt"], expected_red.expand(3, 32, 32))
+        assert len(warnings_seen) == 4
+        assert "5_trunc.jpg" in warnings_seen[3]
+    finally:
+        sr_logger.removeHandler(handler)
+        sr_logger.setLevel(prev_level)
+
+
+def test_mixed_dataset_fallback_paired_and_mixed_source_consistency(tmp_path: Path) -> None:
+    root = tmp_path / "mixed_fallback"
+    gt_color = (10, 200, 150)
+    lq_color = (100, 50, 220)
+    gt_only_color = (240, 180, 30)
+
+    # Sample 0: paired with valid gt but truncated lq
+    _write_solid_image(root / "hr/p0.png", 32, 32, (255, 0, 0))
+    _write_truncated_image(root / "lr/p0.png", 16, 16, seed=10)
+    # Sample 1: gt_only with truncated gt and distinct text_lines
+    _write_truncated_image(root / "hr/g1.png", 64, 64, seed=11)
+    # Sample 2: valid paired sample with its own text_lines
+    _write_solid_image(root / "hr/p2.png", 32, 32, gt_color)
+    _write_solid_image(root / "lr/p2.png", 8, 8, lq_color)
+    # Sample 3: valid gt_only sample with its own text_lines
+    _write_solid_image(root / "hr/g3.png", 32, 32, gt_only_color)
+    # Sample 4: paired with truncated gt and valid lq
+    _write_truncated_image(root / "hr/p4.png", 64, 64, seed=12)
+    _write_solid_image(root / "lr/p4.png", 16, 16, (0, 0, 255))
+
+    manifest = _write_json(
+        tmp_path / "mixed_fb.json",
+        [
+            {
+                "gt": "hr/p0.png",
+                "lq": "lr/p0.png",
+                "text_lines": [{"bbox": [0, 0, 10, 10], "glyphs": [{"char": "A", "bbox": [1, 1, 5, 5]}]}],
+            },
+            {
+                "gt": "hr/g1.png",
+                "text_lines": [{"bbox": [0, 0, 10, 10], "glyphs": [{"char": "B", "bbox": [1, 1, 5, 5]}]}],
+            },
+            {
+                "gt": "hr/p2.png",
+                "lq": "lr/p2.png",
+                "text_lines": [{"bbox": [2, 2, 20, 20], "glyphs": [{"char": "C", "bbox": [4, 4, 12, 12]}]}],
+            },
+            {
+                "gt": "hr/g3.png",
+                "text_lines": [{"bbox": [2, 2, 20, 20], "glyphs": [{"char": "D", "bbox": [4, 4, 12, 12]}]}],
+            },
+            {
+                "gt": "hr/p4.png",
+                "lq": "lr/p4.png",
+                "text_lines": [{"bbox": [0, 0, 10, 10], "glyphs": [{"char": "E", "bbox": [1, 1, 5, 5]}]}],
+            },
+        ],
+    )
+
+    ds = MixedSRDataset(
+        sources=[{"name": "mix_fb", "root_dir": str(root), "json_path": str(manifest), "ratio": 1.0}],
+        gt_size=32,
+        scale=4,
+        augment={"hflip": False, "vflip": False, "rot90": False},
+        has_degradation=True,
+        kernel_cfg={"kernel_size": 7, "kernel_range": [7]},
+        is_main_process=False,
+    )
+
+    # Index 0 (bad lq) -> skips 0 and 1 (bad gt) -> loads paired sample 2 with sample 2's glyph "C"
+    item_p2 = ds[(0, 0)]
+    assert bool(item_p2["need_degradation"].item()) is False
+    assert torch.allclose(
+        item_p2["gt"], (torch.tensor(gt_color, dtype=torch.float32).view(3, 1, 1) / 255.0).expand(3, 32, 32)
+    )
+    assert torch.allclose(
+        item_p2["lq"], (torch.tensor(lq_color, dtype=torch.float32).view(3, 1, 1) / 255.0).expand(3, 8, 8)
+    )
+    assert torch.all(item_p2["kernel1"] == 0.0)
+    assert item_p2["text_lines"][0]["glyphs"][0]["char"] == "C"
+
+    # Index 4 (bad gt) -> wraps to 0 (bad lq), 1 (bad gt), lands on 2 (valid paired)
+    item_wrap = ds[(0, 4)]
+    assert bool(item_wrap["need_degradation"].item()) is False
+    assert item_wrap["text_lines"][0]["glyphs"][0]["char"] == "C"
+
+    # Also verify fallback from broken paired sample into valid gt_only sample preserves need_degradation=True
+    manifest2 = _write_json(
+        tmp_path / "pair_to_gt.json",
+        [
+            {"gt": "hr/p0.png", "lq": "lr/p0.png"},
+            {"gt": "hr/g3.png"},
+        ],
+    )
+    ds2 = MixedSRDataset(
+        sources=[{"name": "p2g", "root_dir": str(root), "json_path": str(manifest2), "ratio": 1.0}],
+        gt_size=32,
+        scale=4,
+        augment={"hflip": False, "vflip": False, "rot90": False},
+        has_degradation=True,
+        kernel_cfg={"kernel_size": 7, "kernel_range": [7]},
+        is_main_process=False,
+    )
+    item_g3 = ds2[0]
+    assert bool(item_g3["need_degradation"].item()) is True
+    assert torch.all(item_g3["lq"] == 0.0)
+    assert item_g3["kernel1"].sum().item() == pytest.approx(1.0, abs=1e-5)
+    assert torch.allclose(
+        item_g3["gt"],
+        (torch.tensor(gt_only_color, dtype=torch.float32).view(3, 1, 1) / 255.0).expand(3, 32, 32),
+    )
+
+
+def test_mixed_dataset_fallback_retry_limits_and_non_load_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import zlib
+
+    import data.mixed_dataset as mixed_mod
+
+    root = tmp_path / "limits"
+    _write_truncated_image(root / "hr/bad0.png", 64, 64, seed=1)
+    _write_truncated_image(root / "hr/bad1.png", 64, 64, seed=2)
+    _write_solid_image(root / "hr/good2.png", 32, 32, (80, 160, 240))
+
+    manifest = _write_json(
+        tmp_path / "limits.json",
+        [{"gt": "hr/bad0.png"}, {"gt": "hr/bad1.png"}, {"gt": "hr/good2.png"}],
+    )
+    src = {"name": "lim", "root_dir": str(root), "json_path": str(manifest), "ratio": 1.0}
+
+    # Invalid max_load_retries rejected up front
+    for bad_retries in (-1, True, False, "1", 1.5):
+        with pytest.raises(ValueError, match="max_load_retries"):
+            MixedSRDataset(
+                sources=[src],
+                gt_size=32,
+                scale=4,
+                has_degradation=True,
+                is_main_process=False,
+                max_load_retries=bad_retries,  # type: ignore[arg-type]
+            )
+
+    # max_load_retries=0 disables fallback and re-raises the original OSError directly
+    ds_no_retry = MixedSRDataset(
+        sources=[src],
+        gt_size=32,
+        scale=4,
+        has_degradation=True,
+        is_main_process=False,
+        max_load_retries=0,
+    )
+    with pytest.raises(OSError, match="truncated"):
+        _ = ds_no_retry[0]
+
+    # max_load_retries=1 tries 2 samples (0, 1) -> fails; starting at 1 tries (1, 2) -> succeeds
+    ds_one_retry = MixedSRDataset(
+        sources=[src],
+        gt_size=32,
+        scale=4,
+        has_degradation=True,
+        is_main_process=False,
+        max_load_retries=1,
+    )
+    with pytest.raises(OSError, match=r"after 2 attempt\(s\)") as exc_info:
+        _ = ds_one_retry[0]
+    assert isinstance(exc_info.value.__cause__, OSError)
+    assert ds_one_retry[1]["gt"].shape == (3, 32, 32)
+
+    # All samples broken -> raises OSError after trying every sample in the source once
+    all_bad_json = _write_json(
+        tmp_path / "all_bad.json",
+        [{"gt": "hr/bad0.png"}, {"gt": "hr/bad1.png"}],
+    )
+    ds_all_bad = MixedSRDataset(
+        sources=[{"name": "all_bad", "root_dir": str(root), "json_path": str(all_bad_json), "ratio": 1.0}],
+        gt_size=32,
+        scale=4,
+        has_degradation=True,
+        is_main_process=False,
+    )
+    with pytest.raises(OSError, match=r"all_bad.*after 2 attempt\(s\)"):
+        _ = ds_all_bad[0]
+
+    # Non-OSError PIL decode exceptions (DecompressionBombError, SyntaxError, zlib.error) also trigger fallback
+    _write_solid_image(root / "hr/ok0.png", 32, 32, (10, 10, 10))
+    _write_solid_image(root / "hr/ok1.png", 32, 32, (90, 180, 250))
+    ok_json = _write_json(tmp_path / "ok2.json", [{"gt": "hr/ok0.png"}, {"gt": "hr/ok1.png"}])
+    real_load_image = mixed_mod.load_image
+
+    for exc_factory in (
+        lambda: Image.DecompressionBombError("too many pixels"),
+        lambda: SyntaxError("broken PNG chunk"),
+        lambda: zlib.error("Error -3 while decompressing data"),
+    ):
+        ds_exc = MixedSRDataset(
+            sources=[{"name": "pil_exc", "root_dir": str(root), "json_path": str(ok_json), "ratio": 1.0}],
+            gt_size=32,
+            scale=4,
+            augment={"hflip": False, "vflip": False, "rot90": False},
+            has_degradation=True,
+            is_main_process=False,
+        )
+
+        def _flaky_load(path: Path, _factory=exc_factory) -> torch.Tensor:
+            if Path(path).name == "ok0.png":
+                raise _factory()
+            return real_load_image(path)
+
+        monkeypatch.setattr(mixed_mod, "load_image", _flaky_load)
+        item = ds_exc[0]
+        expected = (torch.tensor((90, 180, 250), dtype=torch.float32).view(3, 1, 1) / 255.0).expand(3, 32, 32)
+        assert torch.allclose(item["gt"], expected)
+    monkeypatch.setattr(mixed_mod, "load_image", real_load_image)
+
+    # Paired dimension mismatch is NOT an image-load error and MUST still fail fast even when next sample is valid
+    mm_root = tmp_path / "mismatch_keep_fail"
+    _write_solid_image(mm_root / "hr/0.png", 40, 40, (10, 20, 30))
+    _write_solid_image(mm_root / "lr/0.png", 11, 10, (10, 20, 30))
+    _write_solid_image(mm_root / "hr/1.png", 40, 40, (40, 50, 60))
+    _write_solid_image(mm_root / "lr/1.png", 10, 10, (40, 50, 60))
+    mm_json = _write_json(
+        tmp_path / "mm.json",
+        [{"gt": "hr/0.png", "lq": "lr/0.png"}, {"gt": "hr/1.png", "lq": "lr/1.png"}],
+    )
+    ds_mm = MixedSRDataset(
+        sources=[{"name": "mm", "root_dir": str(mm_root), "json_path": str(mm_json), "ratio": 1.0}],
+        gt_size=32,
+        scale=4,
+        has_degradation=False,
+        is_main_process=False,
+    )
+    with pytest.raises(ValueError, match="mismatch"):
+        _ = ds_mm[0]
+
+
+def test_mixed_dataset_fallback_with_multiworker_dataloader(tmp_path: Path) -> None:
+    root = tmp_path / "mp_fallback"
+    entries = []
+    for idx in range(6):
+        rel = f"hr/img_{idx}.png"
+        if idx % 2 == 0:
+            _write_truncated_image(root / rel, 64, 64, seed=idx)
+        else:
+            _write_rgb_image(root / rel, 40, 40, seed=idx)
+        entries.append({"gt": rel})
+    manifest = _write_json(tmp_path / "mp.json", entries)
+
+    ds = MixedSRDataset(
+        sources=[{"name": "mp", "root_dir": str(root), "json_path": str(manifest), "ratio": 1.0}],
+        gt_size=32,
+        scale=4,
+        has_degradation=True,
+        kernel_cfg={"kernel_size": 7, "kernel_range": [7]},
+        is_main_process=False,
+    )
+    sampler = DistributedWeightedInfiniteSampler(
+        source_sizes=ds.source_sizes,
+        ratios=ds.source_ratios,
+        batch_size_per_gpu=4,
+        rank=0,
+        world_size=1,
+        base_seed=7,
+    )
+    loader = DataLoader(ds, batch_size=4, sampler=sampler, num_workers=2)
+    it = iter(loader)
+    for _ in range(4):
+        batch = next(it)
+        assert batch["gt"].shape == (4, 3, 32, 32)
+        assert torch.isfinite(batch["gt"]).all()
+
