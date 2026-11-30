@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import gc
 import json
 import logging
 import math
 import numbers
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -17,7 +19,7 @@ from omegaconf.errors import OmegaConfBaseException
 
 from config.schema import DataSourceConfig, TextPatchConfig
 from config.validation import load_structured_config, validate_text_patch_config
-from utils.text_geometry import canonical_quad
+from utils.text_geometry import canonical_quad_list
 
 __all__ = [
     "TrainSample",
@@ -95,92 +97,148 @@ def _validate_path_arg(val: Any, name: str) -> Path:
     raise ValueError(f"{name} must be a Path or non-empty string, got {val!r}.")
 
 
+@contextlib.contextmanager
+def _gc_disabled() -> Iterator[None]:
+    """Temporarily suspend cyclic GC while constructing large acyclic manifest structures."""
+    was_enabled = gc.isenabled()
+    if was_enabled:
+        gc.disable()
+    try:
+        yield
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
+def _format_context(context: Any) -> str:
+    if type(context) is str:
+        return context
+    if type(context) is tuple:
+        return "".join(_format_context(part) for part in context)
+    return str(context)
+
+
 def _load_json_list(json_path: str | Path) -> tuple[Path, list[dict[str, Any]]]:
     """Read and validate a non-empty list-of-dicts JSON manifest."""
     path = _validate_path_arg(json_path, "json_path")
     if not path.is_file():
         raise FileNotFoundError(f"Manifest JSON file not found: {path}")
 
-    try:
-        raw_text = path.read_text(encoding="utf-8")
-        raw = json.loads(raw_text)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError(f"Failed to parse JSON manifest {path}: {exc}") from exc
+    with _gc_disabled():
+        try:
+            raw_text = path.read_text(encoding="utf-8")
+            raw = json.loads(raw_text)
+            del raw_text
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Failed to parse JSON manifest {path}: {exc}") from exc
 
-    if not isinstance(raw, list):
-        raise ValueError(
-            f"Manifest {path} must be a JSON list of dicts, got {type(raw).__name__}."
-        )
-    if len(raw) == 0:
-        raise ValueError(f"Manifest {path} must not be empty.")
-
-    entries: list[dict[str, Any]] = []
-    for idx, entry in enumerate(raw):
-        if not isinstance(entry, dict):
+        if type(raw) is not list:
             raise ValueError(
-                f"Manifest {path}[{idx}] must be a JSON object (dict), got {type(entry).__name__}."
+                f"Manifest {path} must be a JSON list of dicts, got {type(raw).__name__}."
             )
-        entries.append(entry)
+        if len(raw) == 0:
+            raise ValueError(f"Manifest {path} must not be empty.")
 
-    return path, entries
+        for idx, entry in enumerate(raw):
+            if type(entry) is not dict:
+                raise ValueError(
+                    f"Manifest {path}[{idx}] must be a JSON object (dict), got {type(entry).__name__}."
+                )
+
+    return path, raw
+
+
+def _parse_glyph_entry(raw: Any, context: Any) -> dict[str, Any]:
+    if type(raw) is not dict and not isinstance(raw, Mapping):
+        raise ValueError(
+            f"{_format_context(context)}: glyph entry must be a dict, got {type(raw).__name__}."
+        )
+    ch = raw.get("char")
+    if (type(ch) is not str and not isinstance(ch, str)) or len(ch) != 1 or ch.isspace():
+        raise ValueError(
+            f"{_format_context(context)}: each glyph needs a single non-whitespace 'char', got {ch!r}."
+        )
+    has_quad = "quad" in raw
+    has_bbox = "bbox" in raw
+    if has_quad == has_bbox:
+        raise ValueError(
+            f"{_format_context(context)}: glyph {ch!r} needs exactly one of 'quad' or 'bbox'."
+        )
+    geom = raw["quad"] if has_quad else raw["bbox"]
+    try:
+        pts = canonical_quad_list(geom)
+    except ValueError:
+        try:
+            canonical_quad_list(geom, name=f"{_format_context(context)} glyph {ch!r}")
+        except ValueError as formatted_exc:
+            raise formatted_exc from formatted_exc.__cause__
+    return {"char": ch, "quad": pts}
 
 
 def _normalize_glyph_entry(raw: Any, context: str) -> dict[str, Any]:
-    if not isinstance(raw, Mapping):
-        raise ValueError(f"{context}: glyph entry must be a dict, got {type(raw).__name__}.")
-    ch = raw.get("char")
-    if not isinstance(ch, str) or len(ch) != 1 or ch.isspace():
-        raise ValueError(f"{context}: each glyph needs a single non-whitespace 'char', got {ch!r}.")
-    geom_keys = [k for k in ("quad", "bbox") if k in raw]
-    if len(geom_keys) != 1:
-        raise ValueError(f"{context}: glyph {ch!r} needs exactly one of 'quad' or 'bbox'.")
-    pts = canonical_quad(raw[geom_keys[0]], name=f"{context} glyph {ch!r}")
-    return {"char": ch, "quad": pts.tolist()}
+    return _parse_glyph_entry(raw, context)
 
 
-def _normalize_text_lines(
+def _parse_text_lines(
     raw: Any,
-    context: str,
+    context: Any,
     *,
     image_alignment_valid: bool = True,
 ) -> tuple[dict[str, Any], ...]:
-    if not isinstance(image_alignment_valid, bool):
+    if type(image_alignment_valid) is not bool:
         raise ValueError(
-            f"{context}.alignment_valid must be a bool, got {type(image_alignment_valid).__name__}."
+            f"{_format_context(context)}.alignment_valid must be a bool, "
+            f"got {type(image_alignment_valid).__name__}."
         )
-    if not isinstance(raw, list):
-        raise ValueError(f"{context}: text_lines must be a list, got {type(raw).__name__}.")
+    if type(raw) is not list and not isinstance(raw, list):
+        raise ValueError(
+            f"{_format_context(context)}: text_lines must be a list, got {type(raw).__name__}."
+        )
     normalized: list[dict[str, Any]] = []
     for idx, line in enumerate(raw):
-        if not isinstance(line, Mapping):
+        if type(line) is not dict and not isinstance(line, Mapping):
             raise ValueError(
-                f"{context}[{idx}]: line entry must be a dict, got {type(line).__name__}."
+                f"{_format_context(context)}[{idx}]: line entry must be a dict, "
+                f"got {type(line).__name__}."
             )
         valid = line.get("valid", True)
-        if not isinstance(valid, bool):
-            raise ValueError(f"{context}[{idx}].valid must be a bool.")
+        if type(valid) is not bool:
+            raise ValueError(f"{_format_context(context)}[{idx}].valid must be a bool.")
         line_aligned = line.get("alignment_valid", True)
-        if not isinstance(line_aligned, bool):
-            raise ValueError(f"{context}[{idx}].alignment_valid must be a bool.")
+        if type(line_aligned) is not bool:
+            raise ValueError(f"{_format_context(context)}[{idx}].alignment_valid must be a bool.")
         aligned = image_alignment_valid and line_aligned
-        for flag in ("difficult", "ignore"):
-            flag_val = line.get(flag, False)
-            if not isinstance(flag_val, bool):
-                raise ValueError(f"{context}[{idx}].{flag} must be a bool.")
-            if flag_val:
-                valid = False
-        transcript = line.get("transcript", line.get("transcription", line.get("text", "")))
-        if transcript in ("###", "*"):
+
+        difficult = line.get("difficult", False)
+        if type(difficult) is not bool:
+            raise ValueError(f"{_format_context(context)}[{idx}].difficult must be a bool.")
+        if difficult:
+            valid = False
+        ignore = line.get("ignore", False)
+        if type(ignore) is not bool:
+            raise ValueError(f"{_format_context(context)}[{idx}].ignore must be a bool.")
+        if ignore:
+            valid = False
+
+        if "transcript" in line:
+            transcript = line["transcript"]
+        elif "transcription" in line:
+            transcript = line["transcription"]
+        elif "text" in line:
+            transcript = line["text"]
+        else:
+            transcript = ""
+        if transcript == "###" or transcript == "*":
             valid = False
 
         raw_glyphs = line.get("glyphs")
         if raw_glyphs is None:
             glyphs: list[dict[str, Any]] = []
         else:
-            if not isinstance(raw_glyphs, list):
-                raise ValueError(f"{context}[{idx}].glyphs must be a list.")
+            if type(raw_glyphs) is not list and not isinstance(raw_glyphs, list):
+                raise ValueError(f"{_format_context(context)}[{idx}].glyphs must be a list.")
             glyphs = [
-                _normalize_glyph_entry(g, f"{context}[{idx}].glyphs[{g_idx}]")
+                _parse_glyph_entry(g, (context, "[", idx, "].glyphs[", g_idx, "]"))
                 for g_idx, g in enumerate(raw_glyphs)
             ]
 
@@ -189,23 +247,57 @@ def _normalize_text_lines(
             "alignment_valid": aligned,
             "glyphs": glyphs,
         }
-        for geom_key in ("quad", "points", "bbox", "box"):
-            if geom_key in line:
-                entry["quad"] = canonical_quad(line[geom_key], name=f"{context}[{idx}]").tolist()
-                if isinstance(transcript, str) and transcript:
-                    entry["transcript"] = transcript
-                break
+        if "quad" in line:
+            geom_val = line["quad"]
+            has_geom = True
+        elif "points" in line:
+            geom_val = line["points"]
+            has_geom = True
+        elif "bbox" in line:
+            geom_val = line["bbox"]
+            has_geom = True
+        elif "box" in line:
+            geom_val = line["box"]
+            has_geom = True
+        else:
+            has_geom = False
+
+        if has_geom:
+            try:
+                entry["quad"] = canonical_quad_list(geom_val)
+            except ValueError:
+                try:
+                    canonical_quad_list(geom_val, name=f"{_format_context(context)}[{idx}]")
+                except ValueError as formatted_exc:
+                    raise formatted_exc from formatted_exc.__cause__
+            if transcript and (type(transcript) is str or isinstance(transcript, str)):
+                entry["transcript"] = transcript
         normalized.append(entry)
     return tuple(normalized)
 
 
-def _normalize_flat_glyphs(raw: Any, context: str) -> tuple[dict[str, Any], ...]:
-    if not isinstance(raw, list):
-        raise ValueError(f"{context}: glyphs must be a list, got {type(raw).__name__}.")
+def _normalize_text_lines(
+    raw: Any,
+    context: str,
+    *,
+    image_alignment_valid: bool = True,
+) -> tuple[dict[str, Any], ...]:
+    return _parse_text_lines(raw, context, image_alignment_valid=image_alignment_valid)
+
+
+def _parse_flat_glyphs(raw: Any, context: Any) -> tuple[dict[str, Any], ...]:
+    if type(raw) is not list and not isinstance(raw, list):
+        raise ValueError(
+            f"{_format_context(context)}: glyphs must be a list, got {type(raw).__name__}."
+        )
     glyphs = [
-        _normalize_glyph_entry(g, f"{context}[{g_idx}]") for g_idx, g in enumerate(raw)
+        _parse_glyph_entry(g, (context, "[", g_idx, "]")) for g_idx, g in enumerate(raw)
     ]
     return ({"valid": True, "alignment_valid": True, "glyphs": glyphs},)
+
+
+def _normalize_flat_glyphs(raw: Any, context: str) -> tuple[dict[str, Any], ...]:
+    return _parse_flat_glyphs(raw, context)
 
 
 def _normalize_glyph_key(raw_key: str) -> str:
@@ -248,52 +340,56 @@ def _load_external_glyphs_map(glyphs_json: str | Path) -> _ExternalGlyphsIndex:
     path = _validate_path_arg(glyphs_json, "glyphs_json")
     if not path.is_file():
         raise FileNotFoundError(f"Glyph annotations JSON file not found: {path}")
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError(f"Failed to parse glyphs JSON {path}: {exc}") from exc
-    if not isinstance(raw, dict):
-        raise ValueError(
-            f"Glyph annotations JSON {path} must map image names/stems to line lists, "
-            f"got {type(raw).__name__}."
-        )
-    exact: dict[str, tuple[dict[str, Any], ...]] = {}
-    raw_keys_by_norm: dict[str, str] = {}
-    by_basename: dict[str, set[str]] = {}
-    by_stem: dict[str, set[str]] = {}
-    for raw_name, records in raw.items():
-        if not isinstance(raw_name, str) or not raw_name.strip():
-            raise ValueError(f"{path}: image keys must be non-empty strings.")
-        norm_key = _normalize_glyph_key(raw_name)
-        if norm_key in exact:
-            prev_raw = raw_keys_by_norm[norm_key]
+    with _gc_disabled():
+        try:
+            raw_text = path.read_text(encoding="utf-8")
+            raw = json.loads(raw_text)
+            del raw_text
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Failed to parse glyphs JSON {path}: {exc}") from exc
+        if type(raw) is not dict:
             raise ValueError(
-                f"Duplicate normalized glyph key {norm_key!r} in {path}: "
-                f"raw keys {sorted((prev_raw, raw_name))!r} collide after path normalization."
+                f"Glyph annotations JSON {path} must map image names/stems to line lists, "
+                f"got {type(raw).__name__}."
             )
-        if isinstance(records, Mapping):
-            image_aligned = records.get("alignment_valid", True)
-            if not isinstance(image_aligned, bool):
+        exact: dict[str, tuple[dict[str, Any], ...]] = {}
+        raw_keys_by_norm: dict[str, str] = {}
+        by_basename: dict[str, set[str]] = {}
+        by_stem: dict[str, set[str]] = {}
+        for raw_name, records in raw.items():
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                raise ValueError(f"{path}: image keys must be non-empty strings.")
+            norm_key = _normalize_glyph_key(raw_name)
+            if norm_key in exact:
+                prev_raw = raw_keys_by_norm[norm_key]
                 raise ValueError(
-                    f"{path}:{raw_name}.alignment_valid must be a bool, "
-                    f"got {type(image_aligned).__name__}."
+                    f"Duplicate normalized glyph key {norm_key!r} in {path}: "
+                    f"raw keys {sorted((prev_raw, raw_name))!r} collide after path normalization."
                 )
-            line_list = records.get("lines")
-        else:
-            image_aligned = True
-            line_list = records
-        parsed = _normalize_text_lines(
-            line_list,
-            f"{path}:{raw_name}",
-            image_alignment_valid=image_aligned,
-        )
-        exact[norm_key] = parsed
-        raw_keys_by_norm[norm_key] = raw_name
-        basename, stem = _glyph_key_aliases(norm_key)
-        if basename:
-            by_basename.setdefault(basename, set()).add(norm_key)
-        if stem:
-            by_stem.setdefault(stem, set()).add(norm_key)
+            if type(records) is dict or isinstance(records, Mapping):
+                image_aligned = records.get("alignment_valid", True)
+                if type(image_aligned) is not bool:
+                    raise ValueError(
+                        f"{path}:{raw_name}.alignment_valid must be a bool, "
+                        f"got {type(image_aligned).__name__}."
+                    )
+                line_list = records.get("lines")
+            else:
+                image_aligned = True
+                line_list = records
+            parsed = _parse_text_lines(
+                line_list,
+                (path, ":", raw_name),
+                image_alignment_valid=image_aligned,
+            )
+            exact[norm_key] = parsed
+            raw_keys_by_norm[norm_key] = raw_name
+            basename, stem = _glyph_key_aliases(norm_key)
+            if basename:
+                by_basename.setdefault(basename, set()).add(norm_key)
+            if stem:
+                by_stem.setdefault(stem, set()).add(norm_key)
+        del raw
     return _ExternalGlyphsIndex(
         source_path=path,
         exact=exact,
@@ -347,79 +443,85 @@ def load_train_manifest(
     glyphs_json: str | Path | None = None,
 ) -> tuple[list[TrainSample], SourceStats]:
     """Parse a unified training JSON manifest with per-sample ``gt_only`` vs ``paired`` detection."""
-    path, entries = _load_json_list(json_path)
-    root = _validate_path_arg(root_dir, "root_dir")
+    with _gc_disabled():
+        path, entries = _load_json_list(json_path)
+        root = _validate_path_arg(root_dir, "root_dir")
 
-    if not isinstance(source_name, str):
-        raise ValueError(f"source_name must be a string, got {type(source_name).__name__}.")
-    resolved_name = source_name.strip() if source_name.strip() else path.stem
+        if not isinstance(source_name, str):
+            raise ValueError(f"source_name must be a string, got {type(source_name).__name__}.")
+        resolved_name = source_name.strip() if source_name.strip() else path.stem
 
-    external_glyphs = (
-        _load_external_glyphs_map(glyphs_json) if glyphs_json is not None else None
-    )
-
-    samples: list[TrainSample] = []
-    gt_only_count = 0
-    paired_count = 0
-
-    for idx, entry in enumerate(entries):
-        raw_gt = entry.get("gt")
-        if not is_valid_rel_path(raw_gt):
-            raise ValueError(
-                f"Train manifest {path}[{idx}] (source={resolved_name!r}) is missing a valid "
-                f"non-empty 'gt' path, got {raw_gt!r}."
-            )
-        gt_path = root / raw_gt
-
-        raw_lq = entry.get("lq")
-        if raw_lq is None:
-            lq_path: Path | None = None
-            need_degradation = True
-        elif isinstance(raw_lq, str):
-            if is_valid_rel_path(raw_lq):
-                lq_path = root / raw_lq
-                need_degradation = False
-            else:
-                lq_path = None
-                need_degradation = True
-        else:
-            raise ValueError(
-                f"Train manifest {path}[{idx}] (source={resolved_name!r}) has invalid 'lq' field: "
-                f"expected string or null, got {type(raw_lq).__name__}."
-            )
-
-        if need_degradation:
-            gt_only_count += 1
-        else:
-            paired_count += 1
-
-        sample_lines: tuple[dict[str, Any], ...] | None = None
-        if "text_lines" in entry and entry["text_lines"] is not None:
-            sample_lines = _normalize_text_lines(
-                entry["text_lines"], f"Train manifest {path}[{idx}].text_lines"
-            )
-        elif "glyphs" in entry and entry["glyphs"] is not None:
-            sample_lines = _normalize_flat_glyphs(
-                entry["glyphs"], f"Train manifest {path}[{idx}].glyphs"
-            )
-        elif external_glyphs is not None:
-            sample_lines = _lookup_external_glyphs(
-                external_glyphs,
-                raw_gt,
-                manifest_path=path,
-                sample_idx=idx,
-                source_name=resolved_name,
-            )
-
-        samples.append(
-            TrainSample(
-                gt_path=gt_path,
-                lq_path=lq_path,
-                need_degradation=need_degradation,
-                source_name=resolved_name,
-                text_lines=sample_lines,
-            )
+        external_glyphs = (
+            _load_external_glyphs_map(glyphs_json) if glyphs_json is not None else None
         )
+
+        samples: list[TrainSample] = []
+        gt_only_count = 0
+        paired_count = 0
+
+        for idx, entry in enumerate(entries):
+            raw_gt = entry.get("gt")
+            if not is_valid_rel_path(raw_gt):
+                raise ValueError(
+                    f"Train manifest {path}[{idx}] (source={resolved_name!r}) is missing a valid "
+                    f"non-empty 'gt' path, got {raw_gt!r}."
+                )
+            gt_path = root / raw_gt
+
+            raw_lq = entry.get("lq")
+            if raw_lq is None:
+                lq_path: Path | None = None
+                need_degradation = True
+            elif type(raw_lq) is str or isinstance(raw_lq, str):
+                if raw_lq.strip():
+                    lq_path = root / raw_lq
+                    need_degradation = False
+                else:
+                    lq_path = None
+                    need_degradation = True
+            else:
+                raise ValueError(
+                    f"Train manifest {path}[{idx}] (source={resolved_name!r}) has invalid 'lq' field: "
+                    f"expected string or null, got {type(raw_lq).__name__}."
+                )
+
+            if need_degradation:
+                gt_only_count += 1
+            else:
+                paired_count += 1
+
+            sample_lines: tuple[dict[str, Any], ...] | None = None
+            raw_text_lines = entry.get("text_lines")
+            if raw_text_lines is not None:
+                sample_lines = _parse_text_lines(
+                    raw_text_lines,
+                    ("Train manifest ", path, "[", idx, "].text_lines"),
+                    image_alignment_valid=True,
+                )
+            elif (raw_glyphs := entry.get("glyphs")) is not None:
+                sample_lines = _parse_flat_glyphs(
+                    raw_glyphs,
+                    ("Train manifest ", path, "[", idx, "].glyphs"),
+                )
+            elif external_glyphs is not None:
+                sample_lines = _lookup_external_glyphs(
+                    external_glyphs,
+                    raw_gt,
+                    manifest_path=path,
+                    sample_idx=idx,
+                    source_name=resolved_name,
+                )
+
+            samples.append(
+                TrainSample(
+                    gt_path=gt_path,
+                    lq_path=lq_path,
+                    need_degradation=need_degradation,
+                    source_name=resolved_name,
+                    text_lines=sample_lines,
+                )
+            )
+        del entries
 
     stats = SourceStats(
         name=resolved_name,

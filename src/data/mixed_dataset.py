@@ -33,7 +33,7 @@ from data.transforms import (
     resolve_gt_size,
 )
 from utils.image import load_image
-from utils.text_geometry import canonical_quad
+from utils.text_geometry import canonical_quad_list
 
 __all__ = ["MixedSRDataset", "train_collate_fn"]
 
@@ -161,8 +161,7 @@ def _crop_line_quad(
     if not major_axis_ok or (iw * ih) / aabb_area < min_area_retention:
         return None
 
-    clipped = canonical_quad([ix0, iy0, ix1, iy1], name="cropped line quad")
-    return clipped.tolist()
+    return canonical_quad_list([ix0, iy0, ix1, iy1], name="cropped line quad")
 
 
 def _crop_text_lines(
