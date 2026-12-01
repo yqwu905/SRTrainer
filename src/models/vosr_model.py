@@ -285,13 +285,16 @@ class VOSRPipeline(nn.Module):
             lq_up = x.float().clamp(0.0, 1.0)
 
         lq_pad, (orig_h, orig_w) = pad_to_multiple(lq_up, self._spatial_quantum, mode="reflect")
-        lq_m11 = lq_pad * 2.0 - 1.0
 
-        if self.training and self.train_vae:
+        vae_training = self.training and self.train_vae
+        vae_autocast = (
+            nullcontext()
+            if vae_training
+            else torch.amp.autocast(device_type=lq_pad.device.type, enabled=False)
+        )
+        with torch.set_grad_enabled(torch.is_grad_enabled() and vae_training), vae_autocast:
+            lq_m11 = lq_pad * 2.0 - 1.0
             lq_latent = self.vae.encode_normalized(lq_m11, posterior_mode=self.posterior_mode)
-        else:
-            with torch.no_grad(), torch.amp.autocast(device_type=lq_m11.device.type, enabled=False):
-                lq_latent = self.vae.encode_normalized(lq_m11.float(), posterior_mode=self.posterior_mode)
 
         z_fea = None
         if self.dino is not None and self.dit.z_dims is not None:
