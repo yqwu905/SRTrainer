@@ -23,3 +23,10 @@ trainer:
   val_interval: 100
   save_interval: 500
   log_with: ['tensorboard', 'wandb']
+
+loss:
+  latent:
+    domain: latent
+    weight: 0.0
+    criterion:
+      _target_: torch.nn.MSELoss

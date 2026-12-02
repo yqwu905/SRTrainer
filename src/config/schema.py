@@ -31,6 +31,7 @@ __all__ = [
     "VOSRModelConfig",
     "ArchGroupConfig",
     "LossEntryConfig",
+    "LossDomain",
     "DataSourceConfig",
     "AugmentConfig",
     "KernelConfig",
@@ -211,12 +212,20 @@ class ArchGroupConfig:
         return getattr(self, component)
 
 
+class LossDomain(str, Enum):
+    """Space in which a training criterion compares prediction and target."""
+
+    image = "image"
+    latent = "latent"
+
+
 @dataclass
 class LossEntryConfig:
     """Single named loss entry combining scalar weight and Hydra ``_target_`` criterion."""
 
     weight: float = 1.0
     criterion: dict[str, Any] = field(default_factory=dict)
+    domain: LossDomain = LossDomain.image
 
 
 @dataclass

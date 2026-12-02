@@ -91,6 +91,8 @@ uv sync --extra ocr
 
 ### 1. 训练与多级配置覆盖
 
+两个 VOSR2 实验都可追加 `loss.latent.weight=0.1` 启用 latent MSE（默认权重为 0）。训练日志中的 `loss/latent` 是解码前 SR latent 与 GT 归一化后验均值之间的未加权 MSE，`loss/total` 包含加权后的贡献。GT 与预测采用相同的空间填充，GT 编码分支停止梯度。
+
 ```bash
 # 单卡或通过 accelerate launch 启动多卡训练（基于实验继承配置并临时覆写参数）
 uv run accelerate launch tools/train.py \

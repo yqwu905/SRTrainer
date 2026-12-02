@@ -33,3 +33,9 @@ glyph:
     sync_ddp_counts: true
     cache_dir: null
     local_files_only: false
+
+latent:
+  domain: latent
+  weight: 0.0
+  criterion:
+    _target_: torch.nn.MSELoss

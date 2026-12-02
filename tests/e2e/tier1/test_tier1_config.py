@@ -326,7 +326,7 @@ def test_t1_multilevel_experiment_inheritance(
     assert exp_cfg.arch.dino._target_ == "archs.DINOv2Encoder"
 
     # Partial overrides preserve sibling keys from inherited groups.
-    assert set(exp_cfg.loss.keys()) == {"l1", "lpips", "ocr_kl", "glyph"}
+    assert set(exp_cfg.loss.keys()) == {"l1", "lpips", "ocr_kl", "glyph", "latent"}
     assert exp_cfg.optim.optimizer.lr == pytest.approx(5.0e-6)
     assert list(exp_cfg.optim.optimizer.betas) == [0.9, 0.95]
 
