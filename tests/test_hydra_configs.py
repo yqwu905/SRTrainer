@@ -234,7 +234,7 @@ def test_infer_yaml_defaults_and_vosr_composition(monkeypatch: pytest.MonkeyPatc
     assert cfg_default.infer.tile.blend_mode == "cosine"
     assert cfg_default.hydra.job.chdir is False
     assert cfg_default.hydra.output_subdir is None
-    assert cfg_default.hydra.run.dir == "outputs/infer"
+    assert cfg_default.hydra.run.dir == "."
     assert cfg_default.hydra.job_logging.disable_existing_loggers is True
 
     # Standalone multi-arch VOSR composition + instantiation

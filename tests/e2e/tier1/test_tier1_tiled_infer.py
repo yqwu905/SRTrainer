@@ -313,3 +313,26 @@ def test_t1_directory_cli_writes_jpeg(
     for name, size in (("other_sr.jpg", (34, 42)), ("sample_sr.jpg", (46, 38))):
         with Image.open(output / name) as image:
             assert image.format == "JPEG" and image.size == size
+
+
+def test_t1_multi_input_cli_routes_same_filename_to_paired_directories(
+    tmp_path: Path, synthetic_image_factory: Callable[..., Path], infer_cli_runner: Callable[..., Any],
+) -> None:
+    from PIL import Image
+
+    first = synthetic_image_factory(tmp_path / "set5" / "sample.png", width=23, height=19)
+    second = synthetic_image_factory(tmp_path / "set14" / "sample.png", width=17, height=21)
+    out_a, out_b = tmp_path / "out_a", tmp_path / "out_b"
+    proc = infer_cli_runner([
+        "++model._target_=torch.nn.Identity", "infer.device=cpu", "infer.mixed_precision=no",
+        "infer.suffix=_sr",
+        f"infer.inputs=[{{input:{first.parent},output_dir:{out_a}}},"
+        f"{{input:{second.parent},output_dir:{out_b}}}]",
+    ], cwd=tmp_path)
+
+    assert "2 images" in proc.stdout and f"{out_a}, {out_b}" in proc.stdout
+    for original, output_dir in ((first, out_a), (second, out_b)):
+        with Image.open(original) as expected, Image.open(output_dir / "sample_sr.png") as actual:
+            assert actual.size == expected.size
+            assert actual.tobytes() == expected.tobytes()
+    assert not (tmp_path / "outputs").exists()

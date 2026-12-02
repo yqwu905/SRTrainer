@@ -259,6 +259,18 @@ def test_unified_yaml_rejects_polymorphic_and_unknown_fields(tmp_path: Path) -> 
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(("settings", "error"), [
+    ({"inputs": [{"input": "a"}]}, "output_dir"),
+    ({"inputs": [{"output_dir": "out"}]}, "input"),
+    ({"inputs": [{"input": "a", "output_dir": " "}]}, r"inputs\[0\].output_dir"),
+    ({"input": "b", "inputs": [{"input": "a", "output_dir": "out"}]}, "infer.inputs"),
+    ({"output_dir": "b", "inputs": [{"input": "a", "output_dir": "out"}]}, "infer.inputs"),
+])
+def test_invalid_inference_pairs(settings: dict, error: str) -> None:
+    with pytest.raises(ConfigValidationError, match=error):
+        load_infer_config({"infer": settings})
+
+
 def test_business_range_and_cross_field_validations(tmp_path: Path) -> None:
     # gt_size not divisible by scale
     raw = _minimal_train_dict(tmp_path)

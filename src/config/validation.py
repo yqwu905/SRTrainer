@@ -606,6 +606,14 @@ def validate_infer_config(cfg: InferRootConfig) -> InferRootConfig:
         raise ConfigValidationError(f"scale must be >= 1, got {cfg.scale!r}.")
     inf: InferSettingsConfig = cfg.infer
     _require_non_empty_str(inf.output_dir, "infer.output_dir")
+    if inf.inputs and (inf.input is not None or inf.output_dir != InferSettingsConfig.output_dir):
+        raise ConfigValidationError(
+            "With infer.inputs, specify input and output_dir inside each entry. "
+            "Omit the single-directory infer.input and infer.output_dir settings."
+        )
+    for idx, entry in enumerate(inf.inputs):
+        _require_non_empty_str(entry.input, f"infer.inputs[{idx}].input")
+        _require_non_empty_str(entry.output_dir, f"infer.inputs[{idx}].output_dir")
     _require_optional_non_empty_str(inf.device, "infer.device")
     forbidden = {"/", "\\", os.sep, "\x00"}
     if os.altsep:

@@ -8,12 +8,13 @@ defaults:
   - infer: default
   - override hydra/job_logging: disabled
 
-# Select a model and its architectures, then point infer.input to an image directory.
+# Set infer.inputs to a list of {input, output_dir} pairs, or use infer.input for one directory.
 # Example: model=vosr arch/vae=qwen_vae2d arch/dit=vosr2_dit arch/dino=dinov2_vitl14
 # Component checkpoints can be supplied via model.pretrain.<component>.path.
 hydra:
   job:
     chdir: false
   run:
-    dir: ${infer.output_dir}
+    # Image directories are created by the inference script after input validation.
+    dir: .
   output_subdir: null

@@ -792,7 +792,7 @@ val_use_ema: true
 
 `tools/infer.py` 从 `infer.yaml` 读取 `scale`、模型和通用推理设置。普通 PyTorch 模型（类或工厂函数）由 Hydra 直接实例化。对于 `BaseModel` 子类，`setup_infer(device)` 返回处于评估模式的网络。VOSR 在该方法中构建 VAE、DiT 和可选的 DINO：各组件的基础权重通过架构自带预训练参数或 `model.pretrain.<组件>.{path,strict,key}` 在初始化时加载，若启用了 DiT LoRA 则在挂载后通过 `model.lora.checkpoint` 加载适配器/完整 LoRA 权重。
 
-`infer.input` 指向一个图像目录。入口按文件名排序处理目录顶层的 `.png` 和 `.jpg` 文件，忽略扩展名大小写。每张图的输出路径为 `output_dir/<stem><suffix>.<save_format>`。同目录下同主名的文件会写入同一输出路径。
+`infer.inputs` 是由 `{input, output_dir}` 组成的列表。入口先收集所有输入目录的图像，再加载一次模型，按列表顺序处理各组。单目录也可使用 `infer.input` 和 `infer.output_dir`。每组按文件名排序处理目录顶层的 `.png` 和 `.jpg` 文件，忽略扩展名大小写，结果写入该组的 `output_dir/<stem><suffix>.<save_format>`。同组内同主名的文件会写入同一输出路径。若某组的输出路径与其他组的输入或输出文件重合，入口会在推理前报错。
 
 `infer.device` 可显式指定单个设备。默认使用可用的 CUDA 或 CPU。`infer.mixed_precision` 控制前向精度。具体权重与设备配置示例见 [README 快速开始](../README.md#2-推理toolsinferpy)。
 
