@@ -117,7 +117,7 @@ def test_vosr2_experiment_composition_and_local_inheritance() -> None:
     assert cfg.arch.dit.depth == 36
 
     # Loss group override (vosr2_text)
-    assert set(cfg.loss.keys()) == {"l1", "lpips", "ocr_kl", "glyph"}
+    assert set(cfg.loss.keys()) == {"l1", "lpips", "ocr_kl", "glyph", "latent"}
     assert cfg.loss.l1.criterion._target_ == "losses.L1Loss"
     assert cfg.loss.lpips.criterion._target_ == "losses.LPIPSLoss"
     assert cfg.loss.ocr_kl.criterion._target_ == "losses.OCRKLLoss"
@@ -143,7 +143,8 @@ def test_vosr2_experiment_composition_and_local_inheritance() -> None:
     # Local experiment multi-level inheritance overrides per-arch checkpoint paths cleanly
     cfg_local = _compose("train", overrides=["experiment=vosr2_onestep_text_local"])
     assert cfg_local.exp_name == "vosr2_onestep_text_local"
-    assert set(cfg_local.loss.keys()) == {"l1", "lpips"}
+    assert set(cfg_local.loss.keys()) == {"l1", "lpips", "latent"}
+    assert cfg.loss.latent.weight == cfg_local.loss.latent.weight == 0.0
     assert cfg_local.arch.vae.pretrained_path is not None
     assert cfg_local.arch.vae.subfolder is None
     assert cfg_local.arch.dit.pretrained_path is not None

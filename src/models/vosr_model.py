@@ -19,6 +19,7 @@ from config.schema import (
     ArchGroupConfig,
     InferRootConfig,
     LoRAConfig,
+    LossDomain,
     NoiseInput,
     PretrainEntryConfig,
     TrainConfig,
@@ -257,8 +258,10 @@ class VOSRPipeline(nn.Module):
             ).to(device=lq_latent.device, dtype=lq_latent.dtype)
         return torch.randn_like(lq_latent)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Run one-step VOSR SR on RGB ``[B, 3, H, W]`` in ``[0, 1]`` -> ``[B, 3, H*s, W*s]``."""
+    def forward(
+        self, x: torch.Tensor, *, gt: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return the SR image and, when GT is supplied, the predicted and target latents."""
         if not isinstance(x, torch.Tensor):
             raise TypeError(f"Expected torch.Tensor input, got {type(x).__name__}.")
         if x.ndim != 4:
@@ -292,9 +295,17 @@ class VOSRPipeline(nn.Module):
             if vae_training
             else torch.amp.autocast(device_type=lq_pad.device.type, enabled=False)
         )
-        with torch.set_grad_enabled(torch.is_grad_enabled() and vae_training), vae_autocast:
-            lq_m11 = lq_pad * 2.0 - 1.0
-            lq_latent = self.vae.encode_normalized(lq_m11, posterior_mode=self.posterior_mode)
+        gt_latent = None
+        with vae_autocast:
+            if gt is not None:
+                if gt.shape != lq_up.shape:
+                    raise ValueError(f"Expected GT shape {tuple(lq_up.shape)}, got {tuple(gt.shape)}.")
+                with torch.no_grad():
+                    gt_pad, _ = pad_to_multiple(gt.float().clamp(0, 1), self._spatial_quantum, mode="reflect")
+                    gt_latent = self.vae.encode_normalized(gt_pad * 2.0 - 1.0, posterior_mode=True)
+            with torch.set_grad_enabled(torch.is_grad_enabled() and vae_training):
+                lq_m11 = lq_pad * 2.0 - 1.0
+                lq_latent = self.vae.encode_normalized(lq_m11, posterior_mode=self.posterior_mode)
 
         z_fea = None
         if self.dino is not None and self.dit.z_dims is not None:
@@ -312,7 +323,9 @@ class VOSRPipeline(nn.Module):
         sr_01 = (sr_m11 + 1.0) * 0.5
         if sr_01.shape[-2] != orig_h or sr_01.shape[-1] != orig_w:
             sr_01 = unpad_tensor(sr_01, orig_h, orig_w, scale=1)
-        return sr_01
+        if gt_latent is None:
+            return sr_01
+        return sr_01, sr_latent, gt_latent
 
 
 class VOSRModel(BaseModel):
@@ -338,6 +351,7 @@ class VOSRModel(BaseModel):
         self.vae_ema: ModelEMA | None = None
         self.dit_ema: ModelEMA | None = None
         self.dino_ema: ModelEMA | None = None
+        self.latent_loss_names: set[str] = set()
         self.losses: dict[str, tuple[float, Callable[..., torch.Tensor]]] = {}
         self.degrader: nn.Module | Callable[[dict[str, Any]], dict[str, Any]] | None = None
         self.optimizer: torch.optim.Optimizer | None = None
@@ -598,6 +612,9 @@ class VOSRModel(BaseModel):
         self.accelerator = accelerator
         self.grad_clip_norm = grad_clip_norm
         self.losses = active_losses
+        self.latent_loss_names = {
+            name for name in active_losses if self.cfg.loss[name].domain == LossDomain.latent
+        }
         self.degrader = degrader
         self.pipeline = prepared_pipeline
         self.optimizer = prepared_optimizer
@@ -645,14 +662,21 @@ class VOSRModel(BaseModel):
         try:
             with accelerator.accumulate(self.pipeline):
                 with accelerator.autocast():
-                    pred = self.pipeline(lq)
+                    if self.latent_loss_names:
+                        pred, sr_latent, gt_latent = self.pipeline(lq, gt=gt)
+                    else:
+                        pred = self.pipeline(lq)
                     total_loss: torch.Tensor | None = None
                     step_raw_losses: dict[str, float] = {}
                     for name, (weight, criterion) in self.losses.items():
-                        if getattr(criterion, "needs_batch", False):
-                            raw_loss = criterion(pred, gt, batch=batch)
+                        if name in self.latent_loss_names:
+                            loss_pred, loss_target = sr_latent.float(), gt_latent.float()
                         else:
-                            raw_loss = criterion(pred, gt)
+                            loss_pred, loss_target = pred, gt
+                        if getattr(criterion, "needs_batch", False):
+                            raw_loss = criterion(loss_pred, loss_target, batch=batch)
+                        else:
+                            raw_loss = criterion(loss_pred, loss_target)
                         if not isinstance(raw_loss, torch.Tensor):
                             raise TypeError(
                                 f"Loss {name!r} must return a torch.Tensor, got {type(raw_loss).__name__}."

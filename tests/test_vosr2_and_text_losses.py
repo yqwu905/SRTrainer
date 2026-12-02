@@ -325,6 +325,26 @@ def test_vosr_pipeline_tiled_infer_and_replaceable_components(
     assert dino_calls == 0
 
 
+def test_latent_supervision_uses_aligned_posterior_mean(monkeypatch: pytest.MonkeyPatch) -> None:
+    pipe = _make_tiny_vosr_pipeline(monkeypatch, trainable=VOSRTrainableConfig(vae=True, dit=True))
+    pipe.posterior_mode = False
+    lq = torch.rand(1, 3, 7, 9)
+    gt = torch.rand(1, 3, 28, 36, requires_grad=True)
+    sr, prediction, target = pipe(lq, gt=gt)
+    assert sr.shape == gt.shape
+    with torch.no_grad():
+        padded = F.pad(gt, (0, 12, 0, 4), mode="reflect")
+        expected = pipe.vae.encode_normalized(padded * 2 - 1, posterior_mode=True)
+        decoded = pipe.vae.decode_normalized(prediction)
+        torch.testing.assert_close(sr, (decoded[:, :, :28, :36] + 1) * 0.5)
+    torch.testing.assert_close(target, expected)
+    assert not target.requires_grad
+    F.mse_loss(prediction, target).backward()
+    assert gt.grad is None
+    assert pipe.dit.final_layer.linear.weight.grad.abs().sum() > 0
+    assert all(p.grad is None for p in pipe.vae.decoder.parameters())
+
+
 @pytest.mark.parametrize("use_checkpoint", [False, True])
 def test_vosr_gradient_flow_through_frozen_vae_decoder_into_all_dit_blocks(
     monkeypatch: pytest.MonkeyPatch,
@@ -449,6 +469,11 @@ def test_vosr_model_per_arch_trainability_combinations_ema_and_separate_export(
                 },
             },
             "loss": {
+                "latent": {
+                    "domain": "latent",
+                    "weight": 0.25,
+                    "criterion": {"_target_": "torch.nn.MSELoss"},
+                },
                 "l1": {
                     "weight": 1.0,
                     "criterion": {"_target_": "losses.L1Loss", "reduction": "mean"},
@@ -507,7 +532,8 @@ def test_vosr_model_per_arch_trainability_combinations_ema_and_separate_export(
     batch = {"lq": torch.rand(1, 3, 16, 16), "gt": torch.rand(1, 3, 16, 16)}
     scalars, stepped = model.train_step(batch, global_step=0)
     assert stepped is True
-    assert "loss/total" in scalars and "loss/l1" in scalars
+    assert scalars["loss/latent"] > 0
+    assert scalars["loss/total"] == pytest.approx(scalars["loss/l1"] + 0.25 * scalars["loss/latent"])
 
     for comp, network, ema in networks:
         cur_sd = network.state_dict()
@@ -1060,7 +1086,7 @@ def test_hydra_configs_vosr2_ocr_kl_and_glyph(monkeypatch: pytest.MonkeyPatch) -
     assert cfg.arch.dit.num_heads == 24
     assert cfg.arch.dit.input_size == 64
     assert cfg.arch.dit.z_dims == 1024
-    assert set(cfg.loss.keys()) == {"l1", "lpips", "ocr_kl", "glyph"}
+    assert set(cfg.loss.keys()) == {"l1", "lpips", "ocr_kl", "glyph", "latent"}
     assert cfg.loss.ocr_kl.criterion._target_ == "losses.OCRKLLoss"
     assert cfg.loss.glyph.criterion._target_ == "losses.GlyphLoss"
     assert "revision" not in cfg.loss.glyph.criterion
