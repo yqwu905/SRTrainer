@@ -1,4 +1,4 @@
-"""Single-device offline inference on a directory of PNG and JPG images."""
+"""Single-device offline inference on directories of PNG and JPG images."""
 
 from __future__ import annotations
 
@@ -35,14 +35,21 @@ class InferSummary:
     total_images: int
     elapsed_sec: float
     images_per_sec: float
-    output_dir: Path
+    output_dirs: tuple[Path, ...]
+
+    @property
+    def output_dir(self) -> Path:
+        """First destination, retained for single-directory callers."""
+        return self.output_dirs[0]
 
 
 def collect_input_items(
     input_dir: str | Path | None, output_dir: Path, *, suffix: str, save_format: str,
 ) -> list[InferItem]:
     if not input_dir or not Path(input_dir).is_dir():
-        raise ValueError(f"infer.input must be an existing image directory, got {input_dir!r}.")
+        raise ValueError(
+            f"Expected an existing image directory in infer.input or infer.inputs, got {input_dir!r}."
+        )
     items = [
         InferItem(path, output_dir / f"{path.stem}{suffix}.{save_format}")
         for path in sorted(Path(input_dir).iterdir())
@@ -56,10 +63,33 @@ def collect_input_items(
 def run_infer(cfg: InferRootConfig | DictConfig | Mapping[str, Any]) -> InferSummary:
     infer_root = load_infer_config(cfg)
     inf = infer_root.infer
-    output_dir = Path(inf.output_dir)
-    items = collect_input_items(
-        inf.input, output_dir, suffix=inf.suffix, save_format=inf.save_format.value,
-    )
+    directories: list[tuple[str | None, Path]] = [
+        (entry.input, Path(entry.output_dir)) for entry in inf.inputs
+    ]
+    if not directories:
+        directories = [(inf.input, Path(inf.output_dir))]
+
+    items: list[InferItem] = []
+    previous_inputs: set[Path] = set()
+    previous_outputs: set[Path] = set()
+    for input_dir, output_dir in directories:
+        group = collect_input_items(
+            input_dir, output_dir, suffix=inf.suffix, save_format=inf.save_format.value,
+        )
+        if len(directories) > 1:
+            sources = {item.input_path.resolve() for item in group}
+            destinations = {item.output_path.resolve() for item in group}
+            conflicts = (
+                (sources & previous_outputs)
+                | (destinations & previous_inputs)
+                | (destinations & previous_outputs)
+            )
+            if conflicts:
+                raise ValueError(f"Overlapping infer.inputs entries would overwrite {min(conflicts)}.")
+            previous_inputs.update(sources)
+            previous_outputs.update(destinations)
+        items.extend(group)
+
     device = torch.device(inf.device or ("cuda" if torch.cuda.is_available() else "cpu"))
     model = build_infer_model(infer_root, device=device)
     inferencer = TiledInferencer.from_config(
@@ -67,13 +97,15 @@ def run_infer(cfg: InferRootConfig | DictConfig | Mapping[str, Any]) -> InferSum
         mixed_precision=inf.mixed_precision, device=device,
     )
 
-    output_dir.mkdir(parents=True, exist_ok=True)
+    output_dirs = tuple(output_dir for _, output_dir in directories)
+    for output_dir in output_dirs:
+        output_dir.mkdir(parents=True, exist_ok=True)
     start = time.perf_counter()
     for item in items:
         image = load_image(item.input_path).unsqueeze(0)
         save_image(inferencer.infer_tensor(image), item.output_path)
     elapsed = max(time.perf_counter() - start, 1e-9)
-    return InferSummary(len(items), elapsed, len(items) / elapsed, output_dir)
+    return InferSummary(len(items), elapsed, len(items) / elapsed, output_dirs)
 
 
 @hydra.main(version_base=None, config_path=_CONFIG_DIR, config_name="infer")
@@ -81,7 +113,7 @@ def main(cfg: DictConfig) -> None:
     summary = run_infer(cfg)
     print(
         f"{summary.total_images} images in {summary.elapsed_sec:.2f}s "
-        f"({summary.images_per_sec:.2f} img/s) saved to {summary.output_dir}"
+        f"({summary.images_per_sec:.2f} img/s) saved to {', '.join(map(str, summary.output_dirs))}"
     )
 
 

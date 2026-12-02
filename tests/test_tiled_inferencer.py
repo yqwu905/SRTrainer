@@ -581,6 +581,34 @@ def test_collect_input_errors(tmp_path: Path) -> None:
         collect_input_items(tmp_path, tmp_path, suffix="", save_format="png")
 
 
+@pytest.mark.parametrize("problem", [
+    "missing_input", "output_collision", "overwrites_later_input", "overwrites_earlier_input",
+])
+def test_multi_input_errors_before_model_setup(tmp_path: Path, problem: str) -> None:
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    (first / "sample.png").touch()
+    out_a, out_b = tmp_path / "out_a", tmp_path / "out_b"
+    if problem != "missing_input":
+        second.mkdir()
+        (second / "sample.png").touch()
+    if problem == "output_collision":
+        out_b = out_a
+    if problem == "overwrites_later_input":
+        out_a = second
+    if problem == "overwrites_earlier_input":
+        out_b = first
+    entries = [
+        {"input": str(first), "output_dir": str(out_a)},
+        {"input": str(second), "output_dir": str(out_b)},
+    ]
+    error = "existing image directory" if problem == "missing_input" else "overwrite"
+    with pytest.raises(ValueError, match=error):
+        run_infer({"infer": {"inputs": entries}})
+    assert not (tmp_path / "out_b").exists()
+    assert not (tmp_path / "out_a").exists()
+
+
 @pytest.mark.parametrize("model", [None, {}])
 def test_model_target_required(model) -> None:
     with pytest.raises(ValueError, match="model._target_"):

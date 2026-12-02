@@ -43,6 +43,7 @@ __all__ = [
     "MetricConfig",
     "TrainerConfig",
     "TrainConfig",
+    "InferInputConfig",
     "InferSettingsConfig",
     "InferRootConfig",
 ]
@@ -428,6 +429,14 @@ class TrainConfig:
 
 
 @dataclass
+class InferInputConfig:
+    """One image directory and its destination for offline inference."""
+
+    input: str = MISSING
+    output_dir: str = MISSING
+
+
+@dataclass
 class InferSettingsConfig:
     """Structured inference settings for ``tools/infer.py``."""
 
@@ -438,6 +447,7 @@ class InferSettingsConfig:
     mixed_precision: MixedPrecision = MixedPrecision.bf16
     device: Optional[str] = None
     tile: TileConfig = field(default_factory=TileConfig)
+    inputs: list[InferInputConfig] = field(default_factory=list)
 
 
 @dataclass

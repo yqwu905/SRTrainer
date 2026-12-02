@@ -114,7 +114,7 @@ uv run accelerate launch tools/train.py \
 
 ### 2. 推理（`tools/infer.py`）
 
-将待处理的 `.png` 和 `.jpg` 放在同一目录的顶层。推理按文件名排序，扩展名大小写均可。以下命令在一台设备上使用 VOSR 模型，对每张图按 512 × 512 像素分块，融合后保存到指定目录。
+每个输入目录可以包含多张 `.png` 和 `.jpg`。脚本按文件名排序读取目录顶层的图像，扩展名大小写均可。以下命令在一台设备上加载一次 VOSR 模型，依次处理两个目录，对每张图按 512 × 512 像素分块，融合后保存到各自的输出目录。
 
 ```bash
 uv run python tools/infer.py \
@@ -124,9 +124,11 @@ uv run python tools/infer.py \
   model.pretrain.vae.path=/path/to/vae.safetensors \
   model.pretrain.dit.path=/path/to/dit.safetensors \
   model.pretrain.dino.path=/path/to/dino.safetensors \
-  infer.input=/data/test_imgs infer.output_dir=outputs/vosr2_test \
+  'infer.inputs=[{input:/data/set5,output_dir:outputs/set5},{input:/data/set14,output_dir:outputs/set14}]' \
   'infer.tile.size=[512,512]' infer.tile.overlap=64
 ```
+
+只处理一个目录时，也可以把整条 `infer.inputs` 参数换成 `infer.input=/data/test_imgs infer.output_dir=outputs/vosr2_test`。
 
 将权重路径替换为对应组件的训练导出文件。使用架构自带的预训练权重时，可省略相应的 `model.pretrain` 参数；若 DiT 启用了 LoRA（`model.lora.enable=true`），基础权重由 `arch.dit.pretrained_path` / `model.pretrain.dit.path` 在挂载前加载，含 LoRA 适配器的权重通过 `model.lora.checkpoint` 在挂载后加载。默认设备为可用的 CUDA 或 CPU，也可用 `infer.device=cpu` 等参数显式指定。独立推理时，默认的 `infer.tile.size=null` 会整图前向。
 
