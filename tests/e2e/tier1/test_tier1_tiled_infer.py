@@ -336,3 +336,39 @@ def test_t1_multi_input_cli_routes_same_filename_to_paired_directories(
             assert actual.size == expected.size
             assert actual.tobytes() == expected.tobytes()
     assert not (tmp_path / "outputs").exists()
+
+
+def test_t1_patch_num_cli_resizes_before_inference(
+    tmp_path: Path, synthetic_image_factory: Callable[..., Path], infer_cli_runner: Callable[..., Any],
+) -> None:
+    import torch
+    from torch.nn import functional as F
+
+    from utils.image import load_image
+
+    inputs, outputs = tmp_path / "inputs", tmp_path / "outputs"
+    # Input WxH, resized WxH, columns and rows for rectangular [H=12, W=16] patches.
+    cases = [
+        ("wide.png", 71, 23, 42, 21, 3, 2),
+        ("tall.png", 7, 19, 29, 30, 2, 3),
+        ("square.png", 9, 9, 42, 21, 3, 2),
+    ]
+    for name, w, h, *_ in cases:
+        synthetic_image_factory(inputs / name, width=w, height=h)
+
+    proc = infer_cli_runner([
+        "++model._target_=torch.nn.Upsample", "++model.scale_factor=2", "scale=2",
+        "infer.device=cpu", "infer.mixed_precision=no", "infer.tile.size=[12,16]",
+        "infer.tile.overlap=3", "infer.tile.patch_num=2x3",
+        f"infer.input={inputs}", f"infer.output_dir={outputs}",
+    ], cwd=tmp_path)
+    for name, w, h, target_w, target_h, cols, rows in cases:
+        line, = [line for line in proc.stdout.splitlines() if f"image={inputs / name} |" in line]
+        assert f"input(WxH)={w}x{h} | resized(WxH)={target_w}x{target_h}" in line
+        assert f"patch(WxH)=16x12 | overlap=3 | grid(cols x rows)={cols}x{rows} | patches=6" in line
+        resized = F.interpolate(
+            load_image(inputs / name).unsqueeze(0), size=(target_h, target_w),
+            mode="bicubic", align_corners=False, antialias=True,
+        ).clamp(0, 1)
+        expected = F.interpolate(resized, scale_factor=2, mode="nearest").squeeze(0)
+        torch.testing.assert_close(load_image(outputs / name), expected, atol=1 / 255, rtol=0)

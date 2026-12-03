@@ -113,6 +113,7 @@ class TileConfig:
     batch_size: int = 4
     blend_mode: BlendMode = BlendMode.cosine
     pad_multiple: int = 8
+    patch_num: Optional[str] = None  # Offline input resize grid, SHORTxLONG (e.g. 2x3).
 
 
 @dataclass

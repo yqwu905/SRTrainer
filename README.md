@@ -132,6 +132,8 @@ uv run python tools/infer.py \
 
 只处理一个目录时，也可以把整条 `infer.inputs` 参数换成 `infer.input=/data/test_imgs infer.output_dir=outputs/vosr2_test`。
 
+在上述命令中追加 `infer.tile.patch_num=2x3`，即可沿原图短边切 2 块、长边切 3 块。正方形按宽为长边处理。每个轴的目标长度为 `patch_size + (patch_count - 1) × (patch_size - overlap)`。例如 patch 为 512×512、overlap 为 64 时，横图先缩放到 1408×960，竖图先缩放到 960×1408，均切出 6 个 patch。固定网格可能改变宽高比，输出尺寸为缩放后的尺寸乘以模型倍率。省略 `patch_num` 时按原图尺寸推理。分块推理的逐图日志包含原图和缩放尺寸、patch 尺寸、overlap、行列数和总块数。
+
 将权重路径替换为对应组件的训练导出文件。使用架构自带的预训练权重时，可省略相应的 `model.pretrain` 参数；若 DiT 启用了 LoRA（`model.lora.enable=true`），基础权重由 `arch.dit.pretrained_path` / `model.pretrain.dit.path` 在挂载前加载，含 LoRA 适配器的权重通过 `model.lora.checkpoint` 在挂载后加载。默认设备为可用的 CUDA 或 CPU，也可用 `infer.device=cpu` 等参数显式指定。独立推理时，默认的 `infer.tile.size=null` 会整图前向。
 
 ### 3. TextVerifier Stage-3 资产准备与迁移说明（`GlyphLoss`）

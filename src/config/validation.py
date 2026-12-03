@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import numbers
 import os
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import is_dataclass
 from pathlib import Path
@@ -526,6 +527,8 @@ def _validate_trainer(
                 f"trainer.log_with[{idx}] must be a non-empty tracker name, got {entry!r}."
             )
     _validate_resume(trainer.resume)
+    if trainer.val_tile.patch_num is not None:
+        raise ConfigValidationError("Fixed patch counts are supported for offline inference via infer.tile.patch_num.")
     check_auto_tile = trainer.val_interval > 0 and has_val_suites
     validate_tile_config(
         trainer.val_tile,
@@ -623,6 +626,11 @@ def validate_infer_config(cfg: InferRootConfig) -> InferRootConfig:
             f"infer.suffix={inf.suffix!r} contains forbidden path separator or traversal characters."
         )
     validate_tile_config(inf.tile, field_prefix="infer.tile")
+    if inf.tile.patch_num is not None:
+        if not re.fullmatch(r"[1-9][0-9]*x[1-9][0-9]*", inf.tile.patch_num):
+            raise ConfigValidationError("infer.tile.patch_num must be SHORTxLONG, e.g. 2x3.")
+        if not inf.tile.enabled or inf.tile.size is None:
+            raise ConfigValidationError("infer.tile.patch_num requires enabled tiling with an explicit infer.tile.size.")
     return cfg
 
 
