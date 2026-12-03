@@ -132,7 +132,7 @@ uv run python tools/infer.py \
 
 只处理一个目录时，也可以把整条 `infer.inputs` 参数换成 `infer.input=/data/test_imgs infer.output_dir=outputs/vosr2_test`。
 
-`infer.tile.patch_num=2x3` 表示原图短边切 2 块、长边切 3 块，正方形按宽为长边处理。每个轴的画布长度为 `patch_size + (patch_count - 1) × (patch_size - overlap)`。原图等比缩放到画布内，右侧和底部用边缘像素补齐。拼接后按模型倍率裁去补边，再将结果缩放回原图尺寸。
+`infer.tile.patch_num=4x3` 和 `3x4` 等价。推理时逐张识别原图的长短边，把较大的 patch 数分给长边，较小的分给短边。同一批次中，横图切成 4 列 × 3 行，竖图切成 3 列 × 4 行，正方形按宽为长边处理。每个轴的画布长度为 `patch_size + (patch_count - 1) × (patch_size - overlap)`。原图等比缩放到画布内，右侧和底部用边缘像素补齐。拼接后按模型倍率裁去补边，再将结果缩放回原图尺寸。
 
 例如 4096×3072 的横图配合 `patch_num=3x4`、1024×1024 的 patch 和 64 像素 overlap，内容缩放到 3904×2928，底部补 16 像素形成 3904×2944 的画布，切成 4 列 × 3 行。保存的图片为 4096×3072。日志分别显示原图、缩放内容、画布和输出尺寸，以及 patch 网格和总数。省略 `patch_num` 时沿用模型的原生输出倍率。
 

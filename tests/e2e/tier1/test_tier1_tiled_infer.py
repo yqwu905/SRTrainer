@@ -338,8 +338,9 @@ def test_t1_multi_input_cli_routes_same_filename_to_paired_directories(
     assert not (tmp_path / "outputs").exists()
 
 
+@pytest.mark.parametrize("patch_num", ["2x3", "3x2"])
 def test_t1_patch_num_cli_resizes_before_inference(
-    tmp_path: Path, synthetic_image_factory: Callable[..., Path], infer_cli_runner: Callable[..., Any],
+    patch_num: str, tmp_path: Path, synthetic_image_factory: Callable[..., Path], infer_cli_runner: Callable[..., Any],
 ) -> None:
     import torch
     from torch.nn import functional as F
@@ -359,7 +360,7 @@ def test_t1_patch_num_cli_resizes_before_inference(
     proc = infer_cli_runner([
         "++model._target_=torch.nn.Upsample", "++model.scale_factor=2", "scale=2",
         "infer.device=cpu", "infer.mixed_precision=no", "infer.tile.size=[12,16]",
-        "infer.tile.overlap=3", "infer.tile.patch_num=2x3",
+        "infer.tile.overlap=3", f"infer.tile.patch_num={patch_num}",
         f"infer.input={inputs}", f"infer.output_dir={outputs}",
     ], cwd=tmp_path)
     for name, w, h, content_w, content_h, target_w, target_h, cols, rows in cases:

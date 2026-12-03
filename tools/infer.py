@@ -152,8 +152,8 @@ def run_infer(cfg: InferRootConfig | DictConfig | Mapping[str, Any]) -> InferSum
 
     patch_counts = None
     if inf.tile.patch_num is not None:
-        short_count, long_count = inf.tile.patch_num.split("x")
-        patch_counts = (int(short_count), int(long_count))
+        short_count, long_count = sorted(map(int, inf.tile.patch_num.split("x")))
+        patch_counts = (short_count, long_count)
 
     output_dirs = tuple(output_dir for _, output_dir in directories)
     for output_dir in output_dirs:
