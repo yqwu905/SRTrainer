@@ -61,36 +61,56 @@ def collect_input_items(
     return items
 
 
-def _prepare_image(
+def _resize_image(image: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
+    if image.shape[-2:] == size:
+        return image
+    return F.interpolate(
+        image, size=size, mode="bicubic", align_corners=False, antialias=True,
+    ).clamp_(0, 1)
+
+
+def _infer_image(
     path: Path, inferencer: TiledInferencer, patch_counts: tuple[int, int] | None,
 ) -> torch.Tensor:
     image = load_image(path).unsqueeze(0)
     input_h, input_w = image.shape[-2:]
     if inferencer.tile_size is None:
         print(f"[Infer] image={path} | input(WxH)={input_w}x{input_h} | whole-image inference")
-        return image
+        return inferencer.infer_tensor(image)
 
     tile_h, tile_w = inferencer.tile_size
     overlap = inferencer.tile_overlap
-    h, w = input_h, input_w
+    content_h, content_w = input_h, input_w
+    canvas_h, canvas_w = max(input_h, tile_h), max(input_w, tile_w)
     if patch_counts is not None:
         short_count, long_count = patch_counts
-        rows, cols = (short_count, long_count) if w >= h else (long_count, short_count)
-        h = tile_h + (rows - 1) * (tile_h - overlap)
-        w = tile_w + (cols - 1) * (tile_w - overlap)
-        if (h, w) != (input_h, input_w):
-            image = F.interpolate(
-                image, size=(h, w), mode="bicubic", align_corners=False, antialias=True,
-            ).clamp_(0, 1)
+        rows, cols = (short_count, long_count) if input_w >= input_h else (long_count, short_count)
+        canvas_h = tile_h + (rows - 1) * (tile_h - overlap)
+        canvas_w = tile_w + (cols - 1) * (tile_w - overlap)
 
-    rows = len(compute_tile_starts(h, tile_h, overlap))
-    cols = len(compute_tile_starts(w, tile_w, overlap))
+        ratio = min(canvas_h / input_h, canvas_w / input_w)
+        content_h = max(1, round(input_h * ratio))
+        content_w = max(1, round(input_w * ratio))
+        image = _resize_image(image, (content_h, content_w))
+        pad_h, pad_w = canvas_h - content_h, canvas_w - content_w
+        if pad_h or pad_w:
+            image = F.pad(image, (0, pad_w, 0, pad_h), mode="replicate")
+
+    rows = len(compute_tile_starts(canvas_h, tile_h, overlap))
+    cols = len(compute_tile_starts(canvas_w, tile_w, overlap))
+    output = inferencer.infer_tensor(image)
+    if patch_counts is not None:
+        scale = inferencer.scale
+        content = output[..., :content_h * scale, :content_w * scale]
+        output = _resize_image(content.cpu(), (input_h, input_w))
+
+    out_h, out_w = output.shape[-2:]
     print(
-        f"[Infer] image={path} | input(WxH)={input_w}x{input_h} | resized(WxH)={w}x{h} | "
-        f"patch(WxH)={tile_w}x{tile_h} | overlap={overlap} | "
-        f"grid(cols x rows)={cols}x{rows} | patches={cols * rows}"
+        f"[Infer] image={path} | input(WxH)={input_w}x{input_h} | resized(WxH)={content_w}x{content_h} | "
+        f"canvas(WxH)={canvas_w}x{canvas_h} | patch(WxH)={tile_w}x{tile_h} | overlap={overlap} | "
+        f"grid(cols x rows)={cols}x{rows} | patches={cols * rows} | output(WxH)={out_w}x{out_h}"
     )
-    return image
+    return output
 
 
 def run_infer(cfg: InferRootConfig | DictConfig | Mapping[str, Any]) -> InferSummary:
@@ -140,8 +160,8 @@ def run_infer(cfg: InferRootConfig | DictConfig | Mapping[str, Any]) -> InferSum
         output_dir.mkdir(parents=True, exist_ok=True)
     start = time.perf_counter()
     for item in items:
-        image = _prepare_image(item.input_path, inferencer, patch_counts)
-        save_image(inferencer.infer_tensor(image), item.output_path)
+        output = _infer_image(item.input_path, inferencer, patch_counts)
+        save_image(output, item.output_path)
     elapsed = max(time.perf_counter() - start, 1e-9)
     return InferSummary(len(items), elapsed, len(items) / elapsed, output_dirs)
 
