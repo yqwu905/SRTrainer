@@ -628,7 +628,7 @@ def validate_infer_config(cfg: InferRootConfig) -> InferRootConfig:
     validate_tile_config(inf.tile, field_prefix="infer.tile")
     if inf.tile.patch_num is not None:
         if not re.fullmatch(r"[1-9][0-9]*x[1-9][0-9]*", inf.tile.patch_num):
-            raise ConfigValidationError("infer.tile.patch_num must be SHORTxLONG, e.g. 2x3.")
+            raise ConfigValidationError("infer.tile.patch_num must contain two positive patch counts, e.g. 2x3 or 3x2.")
         if not inf.tile.enabled or inf.tile.size is None:
             raise ConfigValidationError("infer.tile.patch_num requires enabled tiling with an explicit infer.tile.size.")
     return cfg
