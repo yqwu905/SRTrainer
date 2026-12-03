@@ -638,6 +638,18 @@ def test_vosr_model_directory_inference(tmp_path: Path, with_dino: bool) -> None
     assert load_image(summary.output_dir / "odd.png").shape == (3, 46, 58)
 
 
+@pytest.mark.parametrize("tile", [
+    {"size": [48, 48], "patch_num": "2x"},
+    {"size": [48, 48], "patch_num": "0x3"},
+    {"size": [48, 48], "patch_num": "2x3x4"},
+    {"size": [48, 48], "patch_num": "2x3", "enabled": False},
+    {"patch_num": "2x3"},
+])
+def test_invalid_patch_num_rejected_before_model_setup(tile) -> None:
+    with pytest.raises(ValueError, match="infer.tile.patch_num"):
+        run_infer({"infer": {"tile": tile}})
+
+
 def _dummy_sr_factory(num_feat: int = 8) -> DummySRNet:
     return DummySRNet(num_feat=num_feat)
 

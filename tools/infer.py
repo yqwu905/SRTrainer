@@ -11,9 +11,10 @@ from typing import Any
 import hydra
 import torch
 from omegaconf import DictConfig
+from torch.nn import functional as F
 
 from config import InferRootConfig, load_infer_config, register_configs
-from engine.inferencer import TiledInferencer
+from engine.inferencer import TiledInferencer, compute_tile_starts
 from models import build_infer_model
 from utils.image import load_image, save_image
 from utils.npu import setup_npu
@@ -60,6 +61,38 @@ def collect_input_items(
     return items
 
 
+def _prepare_image(
+    path: Path, inferencer: TiledInferencer, patch_counts: tuple[int, int] | None,
+) -> torch.Tensor:
+    image = load_image(path).unsqueeze(0)
+    input_h, input_w = image.shape[-2:]
+    if inferencer.tile_size is None:
+        print(f"[Infer] image={path} | input(WxH)={input_w}x{input_h} | whole-image inference")
+        return image
+
+    tile_h, tile_w = inferencer.tile_size
+    overlap = inferencer.tile_overlap
+    h, w = input_h, input_w
+    if patch_counts is not None:
+        short_count, long_count = patch_counts
+        rows, cols = (short_count, long_count) if w >= h else (long_count, short_count)
+        h = tile_h + (rows - 1) * (tile_h - overlap)
+        w = tile_w + (cols - 1) * (tile_w - overlap)
+        if (h, w) != (input_h, input_w):
+            image = F.interpolate(
+                image, size=(h, w), mode="bicubic", align_corners=False, antialias=True,
+            ).clamp_(0, 1)
+
+    rows = len(compute_tile_starts(h, tile_h, overlap))
+    cols = len(compute_tile_starts(w, tile_w, overlap))
+    print(
+        f"[Infer] image={path} | input(WxH)={input_w}x{input_h} | resized(WxH)={w}x{h} | "
+        f"patch(WxH)={tile_w}x{tile_h} | overlap={overlap} | "
+        f"grid(cols x rows)={cols}x{rows} | patches={cols * rows}"
+    )
+    return image
+
+
 def run_infer(cfg: InferRootConfig | DictConfig | Mapping[str, Any]) -> InferSummary:
     infer_root = load_infer_config(cfg)
     inf = infer_root.infer
@@ -97,12 +130,17 @@ def run_infer(cfg: InferRootConfig | DictConfig | Mapping[str, Any]) -> InferSum
         mixed_precision=inf.mixed_precision, device=device,
     )
 
+    patch_counts = None
+    if inf.tile.patch_num is not None:
+        short_count, long_count = inf.tile.patch_num.split("x")
+        patch_counts = (int(short_count), int(long_count))
+
     output_dirs = tuple(output_dir for _, output_dir in directories)
     for output_dir in output_dirs:
         output_dir.mkdir(parents=True, exist_ok=True)
     start = time.perf_counter()
     for item in items:
-        image = load_image(item.input_path).unsqueeze(0)
+        image = _prepare_image(item.input_path, inferencer, patch_counts)
         save_image(inferencer.infer_tensor(image), item.output_path)
     elapsed = max(time.perf_counter() - start, 1e-9)
     return InferSummary(len(items), elapsed, len(items) / elapsed, output_dirs)
